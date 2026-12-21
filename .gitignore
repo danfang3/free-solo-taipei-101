@@ -1,0 +1,15 @@
+# Secrets: never upload
+.env
+.env.*
+
+# Dependencies
+node_modules
+
+# Course materials (stay on this computer, not in the public repo)
+*.pdf
+CLAUDE.md
+README.md
+.claude/commands/
+
+# Mac clutter
+.DS_Store
