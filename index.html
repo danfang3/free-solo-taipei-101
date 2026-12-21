@@ -281,11 +281,57 @@ const touch = { active: false, x: 0, y: 0, tap: false };
 let cheatBuf = '';
 
 // ---------------------------------------------------------------------
-//  Leaderboard: top 5, name + score + height. Lives in this page only.
+//  Leaderboard: top 5, name + score + height.
+//  Saved forever in the Upstash Redis database through /api/scores when the game
+//  is online. Opened straight from a file, it falls back to this page's memory.
 // ---------------------------------------------------------------------
 const BOARD_SIZE = 5;
 let board = [];               // { name, score, section, meters, how }
 let boardFrom = 'end';        // 'end' (after a run) or 'title'
+const API_URL = '/api/scores';
+const canUseApi = typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && typeof fetch === 'function';
+let boardOnline = false, boardSaving = false;
+
+async function api(method, body) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const res = await fetch(API_URL, {
+      method, signal: ctrl.signal,
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (!res.ok) throw new Error('status ' + res.status);
+    return await res.json();
+  } finally { clearTimeout(timer); }
+}
+// Door 1: ask the database for the top scores
+async function loadBoard() {
+  if (!canUseApi) return;
+  try {
+    const data = await api('GET');
+    if (Array.isArray(data.scores)) {
+      board = data.scores;
+      if (lastEntry) lastEntry = board.find(e => e.id === lastEntry.id) || null;
+      boardOnline = true;
+    }
+  } catch (e) { boardOnline = false; }   // offline: keep the in-page board
+}
+// Door 2: hand the database a new score
+async function saveScore(entry) {
+  if (!canUseApi) return;
+  boardSaving = true;
+  try {
+    const data = await api('POST', entry);
+    if (Array.isArray(data.scores)) {
+      board = data.scores;
+      lastEntry = board.find(e => e.id === entry.id) || null;
+      boardOnline = true;
+    }
+  } catch (e) { boardOnline = false; }
+  boardSaving = false;
+}
+loadBoard();
 let lastEntry = null;
 
 function qualifies(sc) { return sc > 0 && (board.length < BOARD_SIZE || sc > board[board.length - 1].score); }
@@ -326,16 +372,18 @@ function submitName(save) {
   hideNameInput();
   if (save) {
     const name = nameInput.value.trim().toUpperCase().slice(0, 12) || 'CLIMBER';
-    lastEntry = { name, score: G.score, section: G.endInfo.section, meters: G.endInfo.meters, how: G.endInfo.how };
-    board.push(lastEntry);
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    lastEntry = { id, name, score: G.score, section: G.endInfo.section, meters: G.endInfo.meters, how: G.endInfo.how };
+    board.push(lastEntry);                       // show it right away...
     board.sort((a, b) => b.score - a.score);
     board = board.slice(0, BOARD_SIZE);
+    saveScore(lastEntry);                        // ...and save it forever
     SFX.clear();
   }
   G.recorded = true;
   state = 'board'; boardFrom = 'end';
 }
-function openBoard() { lastEntry = null; boardFrom = 'title'; state = 'board'; SFX.select(); }
+function openBoard() { lastEntry = null; boardFrom = 'title'; state = 'board'; SFX.select(); loadBoard(); }
 
 function bounds() { return G && G.stage === 9 ? [165, 315] : [120, 360]; }
 
@@ -349,6 +397,7 @@ function toTitle() {
 function startCrawl() { state = 'crawl'; crawlT = 0; SFX.select(); }
 
 function newGame() {
+  loadBoard();
   G = { clutch: 0, score: 0, lives: 3, stage: 1, face: 'main', spawnT: 1.5, squall: null, chopper: null, boss: null,
         banner: null, clearT: 0, boba: 0, mapSel: 0, mapOpts: [], lastBonus: 0, startY: 0, goalY: 0 };
   parts = [];
@@ -1945,18 +1994,19 @@ function drawBoard() {
   txt('台北101 · 徒手攀登', 240, 128, 14, p.cyan, 'center', true, '700');
   for (let i = 0; i < BOARD_SIZE; i++) {
     const e = board[i], y = 180 + i * 76;
-    const mine = e && e === lastEntry;
+    const mine = e && lastEntry && (e === lastEntry || (e.id && e.id === lastEntry.id));
     ctx.fillStyle = mine ? '#3a2350' : '#21182f'; rr(30, y, 420, 64, 12); ctx.fill();
     ctx.lineWidth = mine ? 3 : 1.5;
     ctx.strokeStyle = mine ? (Math.floor(time * 4) % 2 ? p.accent : p.trim) : 'rgba(255,243,223,0.2)'; ctx.stroke();
     txt('#' + (i + 1), 62, y + 32, 22, i === 0 ? p.trim : p.text);
-    if (!e) { txt('— — —', 240, y + 32, 16, 'rgba(255,243,223,0.35)', 'center', false); continue; }
+    if (!e) { txt(i === 0 && !board.length ? 'No climbers yet. Be the first!' : '— — —', 240, y + 32, 16, i === 0 && !board.length ? p.trim : 'rgba(255,243,223,0.35)', 'center', false); continue; }
     txt(e.name, 96, y + 22, 18, mine ? p.accent : p.text, 'left');
     const howC = e.how === 'SUMMIT' ? '#9be37a' : e.how === 'FELL' ? '#ff8a8a' : p.cyan;
     txt('Section ' + e.section + ' · ' + e.meters + 'm · ' + e.how, 96, y + 45, 12, howC, 'left', true, '700');
     txt(e.score.toLocaleString(), 434, y + 32, 22, p.trim, 'right');
   }
-  if (!board.length) txt('No climbers yet. Be the first!', 240, 150, 14, p.trim, 'center', true, '700');
+  txt(boardSaving ? 'SAVING TO THE DATABASE…' : boardOnline ? '🌏 GLOBAL BOARD · saved forever' : '💻 THIS DEVICE ONLY · resets when the page closes',
+      240, 156, 12, boardOnline ? '#9be37a' : p.text, 'center', true, '700');
   if (boardFrom === 'end') {
     button(120, 572, 240, 50, 'CLIMB AGAIN', () => { newGame(); SFX.select(); });
     txt('ENTER to climb again · ESC for title', 240, 648, 12, p.text, 'center', true, '700');
